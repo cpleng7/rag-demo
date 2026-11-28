@@ -281,6 +281,26 @@ def search(question, k=10, pool=30):
     return [{"text": by_id[c][0], "file": by_id[c][1]["file"], "page": by_id[c][1]["page"]} for c in best]
 
 
+MAX_PAGES = 6            # how many whole pages to give the AI
+PAGE_CHARS = 4000        # cap per page (keeps cost low)
+
+def expand_to_pages(hits):
+    """A hit is a small piece of a page. Give the AI the WHOLE page instead,
+    so a name and its title are never cut apart."""
+    pages = []
+    for h in hits:                                   # keep the search ranking order
+        key = (h["file"], h["page"])
+        if key not in pages:
+            pages.append(key)
+    out = []
+    for f, p in pages[:MAX_PAGES]:
+        got = col.get(where={"$and": [{"file": f}, {"page": p}]}, include=["documents"])
+        parts = sorted(zip(got["ids"], got["documents"]), key=lambda x: int(x[0].rsplit("|", 1)[1]))
+        text = " ".join(d for _, d in parts)[:PAGE_CHARS]
+        out.append({"text": text, "file": f, "page": p})
+    return out
+
+
 def answer(question):
     if col.count() == 0:
         return "📂 No documents yet. Please upload a PDF above."
@@ -289,6 +309,8 @@ def answer(question):
     log(f"🔎 question: {question[:60]!r} → {len(hits)} matching chunks in {time.time() - t:.2f}s")
     if not hits:
         return "I couldn't find this in the documents. Try asking in a different way."
+    hits = expand_to_pages(hits)
+    log(f"📄 sending {len(hits)} full pages: " + ", ".join(f"p{h['page']}" for h in hits))
     context = "\n\n".join(f"[{i+1}] (Source: {h['file']} p.{h['page']})\n{h['text']}"
                           for i, h in enumerate(hits))
     prompt = f"""You are an assistant that answers ONLY from the documents below.
