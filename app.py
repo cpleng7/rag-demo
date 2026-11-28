@@ -155,7 +155,10 @@ def index_existing_pdfs():
                 index_pdf(os.path.join(PDF_DIR, f))
             except Exception as e:
                 log(f"❌ {f}: {type(e).__name__}: {str(e)[:200]}")
-        keyword_index()
+        try:
+            keyword_index()          # build the keyword index now, not on the first question
+        except NameError:
+            pass                     # app still loading; it will be built on the first question
         log(f"Ready. Database has {col.count()} chunks.")
 
 
@@ -284,7 +287,7 @@ def search(question, k=10, pool=30):
 MAX_PAGES = 6            # how many whole pages to give the AI
 PAGE_CHARS = 4000        # cap per page (keeps cost low)
 
-def expand_to_pages(hits):
+def expand_to_pages(hits, max_pages=MAX_PAGES):
     """A hit is a small piece of a page. Give the AI the WHOLE page instead,
     so a name and its title are never cut apart."""
     pages = []
@@ -293,7 +296,7 @@ def expand_to_pages(hits):
         if key not in pages:
             pages.append(key)
     out = []
-    for f, p in pages[:MAX_PAGES]:
+    for f, p in pages[:max_pages]:
         got = col.get(where={"$and": [{"file": f}, {"page": p}]}, include=["documents"])
         parts = sorted(zip(got["ids"], got["documents"]), key=lambda x: int(x[0].rsplit("|", 1)[1]))
         text = " ".join(d for _, d in parts)[:PAGE_CHARS]
@@ -301,15 +304,52 @@ def expand_to_pages(hits):
     return out
 
 
+def plan_queries(question):
+    """Ask the AI to split a big question into small searches.
+    e.g. 'revenue 2021 to 2025' -> one search per year. Simple questions stay as one search."""
+    if PROVIDER != "claude":
+        return [question]
+    t = time.time()
+    try:
+        msg = claude.messages.create(model=CLAUDE_MODEL, max_tokens=300, messages=[{"role": "user", "content":
+            "You write search queries for a document search engine. The documents are company annual "
+            "reports, mostly in Indonesian, some in English.\n"
+            "Split the question below into at most 6 short search queries, one per line, nothing else. "
+            "Make one query per year, company, or topic the question covers, and use the words the "
+            "report itself would use, in Indonesian AND English (e.g. 'pendapatan usaha 2022 revenue'). "
+            "If the question is simple, return just one query.\n\nQuestion: " + question}])
+        text = "".join(b.text for b in msg.content if b.type == "text")
+        queries = [q.strip(" -•*0123456789.").strip() for q in text.splitlines() if q.strip()][:6]
+        log(f"🧭 planned {len(queries)} searches in {time.time() - t:.1f}s: {queries}")
+        return queries or [question]
+    except Exception as e:
+        log(f"⚠️ planning failed ({type(e).__name__}), using the question as is")
+        return [question]
+
+
+def multi_search(question):
+    """Run every planned search and mix the results so each part of the question gets pages."""
+    queries = plan_queries(question)
+    if len(queries) == 1:
+        return search(queries[0]), 1
+    results = [search(q, k=4) for q in queries]
+    mixed = []
+    for i in range(max(len(r) for r in results)):    # take the 1st of each, then the 2nd of each...
+        for r in results:
+            if i < len(r):
+                mixed.append(r[i])
+    return mixed, len(queries)
+
+
 def answer(question):
     if col.count() == 0:
         return "📂 No documents yet. Please upload a PDF above."
     t = time.time()
-    hits = search(question)
+    hits, n_queries = multi_search(question)
     log(f"🔎 question: {question[:60]!r} → {len(hits)} matching chunks in {time.time() - t:.2f}s")
     if not hits:
         return "I couldn't find this in the documents. Try asking in a different way."
-    hits = expand_to_pages(hits)
+    hits = expand_to_pages(hits, max_pages=min(12, max(MAX_PAGES, 2 * n_queries)))
     log(f"📄 sending {len(hits)} full pages: " + ", ".join(f"p{h['page']}" for h in hits))
     context = "\n\n".join(f"[{i+1}] (Source: {h['file']} p.{h['page']})\n{h['text']}"
                           for i, h in enumerate(hits))
