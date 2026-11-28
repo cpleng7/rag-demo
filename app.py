@@ -1,6 +1,6 @@
 """
 AI Document Assistant (RAG) - lightweight server version (AWS Lightsail)
-Embeddings come from the Gemini API, so the server needs very little memory.
+Embeddings are computed on the server (needs ~2 GB RAM); Gemini writes the answers.
 API key: put it in the environment variable GEMINI_API_KEY
 """
 import os
@@ -38,33 +38,22 @@ def _supports(m, action):
     return action in (getattr(m, "supported_actions", None) or [])
 
 
-# Embedding model: picked automatically, override with EMBED_MODEL
-EMBED_MODEL = os.environ.get("EMBED_MODEL") or next(
-    (m.name.replace("models/", "") for m in _models
-     if _supports(m, "embedContent") and "embedding" in m.name), "gemini-embedding-001")
-print("Embedding model:", EMBED_MODEL)
+# ---------- Embeddings: computed on this server (no API limits, no cost) ----------
+from sentence_transformers import SentenceTransformer
+
+EMBED_MODEL = os.environ.get("EMBED_MODEL", "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2")
+print("Loading embedding model:", EMBED_MODEL)
+_embedder = SentenceTransformer(EMBED_MODEL, device="cpu")
 
 
 def embed(texts):
-    """Turn a list of texts into vectors using the Gemini API (batches of 50, with retry)."""
-    vectors = []
-    for i in range(0, len(texts), 50):
-        batch = texts[i:i + 50]
-        for attempt in range(4):
-            try:
-                res = llm.models.embed_content(model=EMBED_MODEL, contents=batch)
-                vectors.extend([e.values for e in res.embeddings])
-                break
-            except errors.APIError:
-                if attempt == 3:
-                    raise
-                time.sleep(2 ** attempt * 2)
-    return vectors
+    """Turn a list of texts into vectors on the local CPU (supports Chinese, English, Malay, Indonesian...)."""
+    return _embedder.encode(texts, batch_size=32, show_progress_bar=False).tolist()
 
 
 # ---------- Vector database (saved on disk, survives restarts) ----------
 db = chromadb.PersistentClient(path="chroma_db")
-col = db.get_or_create_collection("docs", metadata={"hnsw:space": "cosine"})
+col = db.get_or_create_collection("docs_local", metadata={"hnsw:space": "cosine"})
 
 
 def split_text(text, size=CHUNK_SIZE, overlap=OVERLAP):
@@ -107,7 +96,10 @@ def index_pdf(path):
 
 for f in sorted(os.listdir(PDF_DIR)):
     if f.lower().endswith(".pdf"):
-        print(index_pdf(os.path.join(PDF_DIR, f)))
+        try:
+            print(index_pdf(os.path.join(PDF_DIR, f)))
+        except Exception as e:
+            print(f"Could not index {f}: {e}")
 
 # ---------- Answer model (auto retry + backup models) ----------
 all_flash = [m.name.replace("models/", "") for m in _models
@@ -170,9 +162,13 @@ def handle_upload(files):
     logs = []
     for f in files:
         src = f if isinstance(f, str) else f.name
-        dst = os.path.join(PDF_DIR, os.path.basename(src))
-        shutil.copy(src, dst)
-        logs.append(index_pdf(dst))
+        name = os.path.basename(src)
+        dst = os.path.join(PDF_DIR, name)
+        try:
+            shutil.copy(src, dst)
+            logs.append(index_pdf(dst))
+        except Exception as e:
+            logs.append(f"❌ {name}: {type(e).__name__}: {str(e)[:200]}")
     logs.append(f"\nTotal chunks: {col.count()}")
     return "\n".join(logs)
 
