@@ -4,8 +4,23 @@ Embeddings are computed on the server (needs ~2 GB RAM); Gemini writes the answe
 API key: put it in the environment variable GEMINI_API_KEY
 """
 import os
+import sys
 import time
 import shutil
+import threading
+
+# Print messages immediately (services otherwise hold them back in a buffer)
+sys.stdout.reconfigure(line_buffering=True)
+
+STATUS = {"text": "Starting..."}      # shown on the web page
+INDEX_LOCK = threading.Lock()          # only one indexing job at a time
+
+
+def log(msg):
+    """Print with a timestamp and remember it as the latest status."""
+    line = f"{time.strftime('%H:%M:%S')} {msg}"
+    print(line, flush=True)
+    STATUS["text"] = line
 
 import chromadb
 import gradio as gr
@@ -75,31 +90,65 @@ def is_indexed(name):
     return len(col.get(where={"file": name}, limit=1)["ids"]) > 0
 
 
-def index_pdf(path):
+def index_pdf(path, progress=None):
+    """Read a PDF, split it into chunks, embed them and store them. Reports progress at every step."""
     name = os.path.basename(path)
     if is_indexed(name):
         return f"⏭️ {name}: already indexed"
+
+    t0 = time.time()
+    reader = PdfReader(path)
+    n_pages = len(reader.pages)
+    log(f"📖 {name}: reading {n_pages} pages")
     texts, metas, ids = [], [], []
-    for page_no, page in enumerate(PdfReader(path).pages, start=1):
+    for page_no, page in enumerate(reader.pages, start=1):
         for j, piece in enumerate(split_text((page.extract_text() or "").strip())):
             texts.append(piece)
             metas.append({"file": name, "page": page_no})
             ids.append(f"{name}|p{page_no}|{j}")
+        if page_no % 20 == 0 or page_no == n_pages:
+            log(f"📖 {name}: read page {page_no}/{n_pages} ({len(texts)} chunks so far)")
+            if progress:
+                progress(0.3 * page_no / n_pages, desc=f"Reading {name}: page {page_no}/{n_pages}")
+
     if not texts:
         return f"⚠️ {name}: no text found (scanned PDF needs OCR)"
-    vectors = embed(texts)
-    for i in range(0, len(texts), 1000):
+
+    total = len(texts)
+    log(f"🧮 {name}: embedding {total} chunks")
+    vectors, t1, BATCH = [], time.time(), 64
+    for i in range(0, total, BATCH):
+        vectors.extend(embed(texts[i:i + BATCH]))
+        done = len(vectors)
+        speed = done / max(time.time() - t1, 0.001)
+        eta = (total - done) / max(speed, 0.001)
+        log(f"🧮 {name}: embedded {done}/{total} ({done * 100 // total}%), "
+            f"{speed:.0f} chunks/s, about {eta / 60:.1f} min left")
+        if progress:
+            progress(0.3 + 0.7 * done / total, desc=f"Embedding {name}: {done}/{total} chunks")
+
+    for i in range(0, total, 1000):
         col.add(ids=ids[i:i + 1000], documents=texts[i:i + 1000],
                 embeddings=vectors[i:i + 1000], metadatas=metas[i:i + 1000])
-    return f"✅ {name}: {len(texts)} chunks"
+    msg = f"✅ {name}: {total} chunks in {(time.time() - t0) / 60:.1f} min"
+    log(msg)
+    return msg
 
 
-for f in sorted(os.listdir(PDF_DIR)):
-    if f.lower().endswith(".pdf"):
-        try:
-            print(index_pdf(os.path.join(PDF_DIR, f)))
-        except Exception as e:
-            print(f"Could not index {f}: {e}")
+def index_existing_pdfs():
+    """Index PDFs already in the folder (e.g. after a restart) without blocking the web page."""
+    with INDEX_LOCK:
+        files = sorted(f for f in os.listdir(PDF_DIR) if f.lower().endswith(".pdf"))
+        log(f"Startup: {len(files)} PDF(s) in '{PDF_DIR}'")
+        for f in files:
+            try:
+                index_pdf(os.path.join(PDF_DIR, f))
+            except Exception as e:
+                log(f"❌ {f}: {type(e).__name__}: {str(e)[:200]}")
+        log(f"Ready. Database has {col.count()} chunks.")
+
+
+threading.Thread(target=index_existing_pdfs, daemon=True).start()
 
 # ---------- Answer model (auto retry + backup models) ----------
 all_flash = [m.name.replace("models/", "") for m in _models
@@ -156,19 +205,23 @@ Rules:
 
 
 # ---------- 网页界面 ----------
-def handle_upload(files):
+def handle_upload(files, progress=gr.Progress()):
     if not files:
         return "No file selected"
     logs = []
-    for f in files:
-        src = f if isinstance(f, str) else f.name
-        name = os.path.basename(src)
-        dst = os.path.join(PDF_DIR, name)
-        try:
-            shutil.copy(src, dst)
-            logs.append(index_pdf(dst))
-        except Exception as e:
-            logs.append(f"❌ {name}: {type(e).__name__}: {str(e)[:200]}")
+    if INDEX_LOCK.locked():
+        progress(0, desc="Waiting for background indexing to finish...")
+    with INDEX_LOCK:
+        for f in files:
+            src = f if isinstance(f, str) else f.name
+            name = os.path.basename(src)
+            dst = os.path.join(PDF_DIR, name)
+            try:
+                shutil.copy(src, dst)
+                logs.append(index_pdf(dst, progress))
+            except Exception as e:
+                logs.append(f"❌ {name}: {type(e).__name__}: {str(e)[:200]}")
+                log(logs[-1])
     logs.append(f"\nTotal chunks: {col.count()}")
     return "\n".join(logs)
 
@@ -188,6 +241,9 @@ with gr.Blocks(title=TITLE) as demo:
         uploader = gr.File(file_count="multiple", file_types=[".pdf"], label="Choose PDF files")
         status = gr.Textbox(label="Status", value=list_files(), lines=3)
         uploader.upload(handle_upload, inputs=uploader, outputs=status)
+    with gr.Row():
+        live = gr.Textbox(label="Server status (latest step)", value=lambda: STATUS["text"], lines=1, scale=4)
+        gr.Button("🔄 Refresh status", scale=1).click(lambda: STATUS["text"], outputs=live)
     gr.ChatInterface(fn=chat, examples=["What is this document about?",
                                         "List the key points.",
                                         "这份文件的重点是什么？"])
