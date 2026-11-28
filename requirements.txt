@@ -3,3 +3,4 @@ chromadb
 pypdf
 gradio
 sentence-transformers
+rank-bm25

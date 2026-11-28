@@ -40,7 +40,12 @@ PDF_DIR = "pdfs"                       # 放在 Space 这个文件夹的 PDF 会
 os.makedirs(PDF_DIR, exist_ok=True)
 
 # ---------- Gemini client ----------
-llm = genai.Client(api_key=os.environ.get("GEMINI_API_KEY", ""))
+from google.genai import types
+
+GEN_TIMEOUT_S = 30        # max seconds to wait for one Gemini reply
+ANSWER_BUDGET_S = 60      # max seconds for the whole answer, including retries
+llm = genai.Client(api_key=os.environ.get("GEMINI_API_KEY", ""),
+                   http_options=types.HttpOptions(timeout=GEN_TIMEOUT_S * 1000))
 
 try:
     _models = list(llm.models.list())
@@ -94,7 +99,9 @@ def index_pdf(path, progress=None):
     """Read a PDF, split it into chunks, embed them and store them. Reports progress at every step."""
     name = os.path.basename(path)
     if is_indexed(name):
-        return f"⏭️ {name}: already indexed"
+        msg = f"⏭️ {name}: already indexed"
+        log(msg)
+        return msg
 
     t0 = time.time()
     reader = PdfReader(path)
@@ -145,6 +152,7 @@ def index_existing_pdfs():
                 index_pdf(os.path.join(PDF_DIR, f))
             except Exception as e:
                 log(f"❌ {f}: {type(e).__name__}: {str(e)[:200]}")
+        keyword_index()
         log(f"Ready. Database has {col.count()} chunks.")
 
 
@@ -154,36 +162,88 @@ threading.Thread(target=index_existing_pdfs, daemon=True).start()
 all_flash = [m.name.replace("models/", "") for m in _models
              if _supports(m, "generateContent") and "flash" in m.name
              and not any(x in m.name for x in ["image", "tts", "live", "audio", "embed"])]
-CANDIDATES = [MODEL] + [m for m in sorted(all_flash, reverse=True) if m != MODEL]
+CANDIDATES = ([MODEL] + [m for m in sorted(all_flash, reverse=True) if m != MODEL])[:3]
+print("Answer models:", CANDIDATES, flush=True)
 
 
 def generate(prompt):
+    """Ask Gemini for an answer. Gives up after ANSWER_BUDGET_S seconds instead of waiting forever."""
+    start = time.time()
     for model in CANDIDATES:
-        for attempt in range(3):
+        for attempt in (1, 2):
+            if time.time() - start > ANSWER_BUDGET_S:
+                log(f"⏱️ gave up after {time.time() - start:.0f}s")
+                return "⚠️ The AI service is slow right now. Please try again in a minute."
+            t = time.time()
             try:
-                return llm.models.generate_content(model=model, contents=prompt).text
-            except errors.ServerError:       # 503 忙碌：等一下再试
-                time.sleep(2 ** attempt * 2)
-            except errors.ClientError:       # 404/429：换下一个模型
+                text = llm.models.generate_content(model=model, contents=prompt).text
+                log(f"🤖 {model}: answered in {time.time() - t:.1f}s (attempt {attempt})")
+                return text
+            except errors.ServerError as e:      # 503 busy: wait a little, try once more
+                log(f"⚠️ {model}: busy ({e.code}) after {time.time() - t:.1f}s, attempt {attempt}")
+                time.sleep(3)
+            except errors.ClientError as e:      # 404 / 429 quota: move to the next model
+                log(f"⚠️ {model}: {e.code} {str(e)[:120]}")
+                break
+            except Exception as e:               # timeout or network problem
+                log(f"⚠️ {model}: {type(e).__name__} after {time.time() - t:.1f}s")
                 break
     return "⚠️ The AI service is busy right now. Please try again in a few minutes."
 
 
 # ---------- 检索 + 回答 ----------
-def search(question, k=5):
+# ---------- Hybrid search: meaning (vectors) + exact words (BM25) ----------
+import re
+from rank_bm25 import BM25Okapi
+
+def tokenize(text):
+    return re.findall(r"\w+", text.lower())
+
+BM25 = {"index": None, "ids": [], "count": -1}
+
+def keyword_index():
+    """Build the keyword index once (and again after new PDFs are added)."""
+    n = col.count()
+    if BM25["count"] != n:
+        t = time.time()
+        data = col.get(include=["documents"])
+        BM25["ids"] = data["ids"]
+        BM25["index"] = BM25Okapi([tokenize(d) for d in data["documents"]])
+        BM25["count"] = n
+        log(f"🔤 keyword index built: {n} chunks in {time.time() - t:.1f}s")
+    return BM25
+
+def search(question, k=10, pool=30):
     if col.count() == 0:
         return []
-    res = col.query(query_embeddings=embed([question]),
-                    n_results=min(k, col.count()))
-    return [{"text": t, "file": m["file"], "page": m["page"]}
-            for t, m, d in zip(res["documents"][0], res["metadatas"][0], res["distances"][0])
-            if d <= MAX_DISTANCE]
+    # 1) meaning search
+    res = col.query(query_embeddings=embed([question]), n_results=min(pool, col.count()))
+    vec_ids = [i for i, d in zip(res["ids"][0], res["distances"][0]) if d <= MAX_DISTANCE]
+    # 2) keyword search
+    kw = keyword_index()
+    scores = kw["index"].get_scores(tokenize(question))
+    top = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[:pool]
+    kw_ids = [kw["ids"][i] for i in top if scores[i] > 0]
+    # 3) merge both lists (Reciprocal Rank Fusion): chunks high in either list win
+    rrf = {}
+    for ranked in (vec_ids, kw_ids):
+        for rank, cid in enumerate(ranked):
+            rrf[cid] = rrf.get(cid, 0) + 1 / (60 + rank)
+    best = sorted(rrf, key=rrf.get, reverse=True)[:k]
+    if not best:
+        return []
+    got = col.get(ids=best, include=["documents", "metadatas"])
+    by_id = {i: (d, m) for i, d, m in zip(got["ids"], got["documents"], got["metadatas"])}
+    log(f"   meaning={len(vec_ids)} keyword={len(kw_ids)} → using top {len(best)}")
+    return [{"text": by_id[c][0], "file": by_id[c][1]["file"], "page": by_id[c][1]["page"]} for c in best]
 
 
 def answer(question):
     if col.count() == 0:
         return "📂 No documents yet. Please upload a PDF above."
+    t = time.time()
     hits = search(question)
+    log(f"🔎 question: {question[:60]!r} → {len(hits)} matching chunks in {time.time() - t:.2f}s")
     if not hits:
         return "I couldn't find this in the documents. Try asking in a different way."
     context = "\n\n".join(f"[{i+1}] (Source: {h['file']} p.{h['page']})\n{h['text']}"
