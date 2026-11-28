@@ -1,7 +1,8 @@
 """
 AI Document Assistant (RAG) - lightweight server version (AWS Lightsail)
 Embeddings are computed on the server (needs ~2 GB RAM); Gemini writes the answers.
-API key: put it in the environment variable GEMINI_API_KEY
+Choose the AI with LLM_PROVIDER=claude or gemini (in /etc/rag-demo.env).
+Keys: ANTHROPIC_API_KEY for Claude, GEMINI_API_KEY for Gemini.
 """
 import os
 import sys
@@ -30,7 +31,9 @@ from pypdf import PdfReader
 
 # ========= 设置（以后只改这里） =========
 TITLE = "📚 AI Document Assistant"      # 网页标题，可换成你的品牌名
-MODEL = os.environ.get("MODEL", "gemini-3.8-flash")  # Google 换模型时改这里
+PROVIDER = os.environ.get("LLM_PROVIDER", "gemini").lower()   # "claude" or "gemini"
+MODEL = os.environ.get("MODEL", "gemini-3.8-flash")            # Gemini model
+CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-haiku-5-5")  # Claude model
 CHUNK_SIZE = 500
 OVERLAP = 100
 MAX_DISTANCE = 0.75                    # 越小越严格
@@ -42,8 +45,8 @@ os.makedirs(PDF_DIR, exist_ok=True)
 # ---------- Gemini client ----------
 from google.genai import types
 
-GEN_TIMEOUT_S = 30        # max seconds to wait for one Gemini reply
-ANSWER_BUDGET_S = 60      # max seconds for the whole answer, including retries
+GEN_TIMEOUT_S = 60        # max seconds to wait for one Gemini reply
+ANSWER_BUDGET_S = 90      # max seconds for the whole answer, including retries
 llm = genai.Client(api_key=os.environ.get("GEMINI_API_KEY", ""),
                    http_options=types.HttpOptions(timeout=GEN_TIMEOUT_S * 1000))
 
@@ -166,7 +169,10 @@ CANDIDATES = ([MODEL] + [m for m in sorted(all_flash, reverse=True) if m != MODE
 print("Answer models:", CANDIDATES, flush=True)
 
 
-def generate(prompt):
+FAST = {"cfg": types.GenerateContentConfig(
+    thinking_config=types.ThinkingConfig(thinking_level="low"))}
+
+def generate_gemini(prompt):
     """Ask Gemini for an answer. Gives up after ANSWER_BUDGET_S seconds instead of waiting forever."""
     start = time.time()
     for model in CANDIDATES:
@@ -176,19 +182,56 @@ def generate(prompt):
                 return "⚠️ The AI service is slow right now. Please try again in a minute."
             t = time.time()
             try:
-                text = llm.models.generate_content(model=model, contents=prompt).text
+                text = llm.models.generate_content(model=model, contents=prompt, config=FAST['cfg']).text
                 log(f"🤖 {model}: answered in {time.time() - t:.1f}s (attempt {attempt})")
                 return text
             except errors.ServerError as e:      # 503 busy: wait a little, try once more
                 log(f"⚠️ {model}: busy ({e.code}) after {time.time() - t:.1f}s, attempt {attempt}")
                 time.sleep(3)
             except errors.ClientError as e:      # 404 / 429 quota: move to the next model
+                if e.code == 400 and FAST["cfg"] is not None:   # model doesn't accept "think less"
+                    log(f"ℹ️ {model}: thinking setting not supported, using default")
+                    FAST["cfg"] = None
+                    continue
                 log(f"⚠️ {model}: {e.code} {str(e)[:120]}")
                 break
             except Exception as e:               # timeout or network problem
                 log(f"⚠️ {model}: {type(e).__name__} after {time.time() - t:.1f}s")
                 break
     return "⚠️ The AI service is busy right now. Please try again in a few minutes."
+
+
+# ---------- Claude ----------
+claude = None
+if PROVIDER == "claude":
+    import anthropic
+    claude = anthropic.Anthropic(api_key=os.environ.get("ANTHROPIC_API_KEY", ""),
+                                 timeout=GEN_TIMEOUT_S, max_retries=2)
+    print("Answer model: Claude", CLAUDE_MODEL, flush=True)
+
+
+def generate_claude(prompt):
+    """Ask Claude for an answer (the SDK retries busy errors twice by itself)."""
+    t = time.time()
+    try:
+        msg = claude.messages.create(model=CLAUDE_MODEL, max_tokens=1500,
+                                     messages=[{"role": "user", "content": prompt}])
+        text = "".join(b.text for b in msg.content if b.type == "text")
+        log(f"🤖 {CLAUDE_MODEL}: answered in {time.time() - t:.1f}s "
+            f"({msg.usage.input_tokens} in / {msg.usage.output_tokens} out tokens)")
+        return text
+    except anthropic.AuthenticationError:
+        log("⚠️ Claude: API key rejected (check ANTHROPIC_API_KEY)")
+        return "⚠️ The AI key is not set up correctly. Please contact the admin."
+    except anthropic.APIStatusError as e:
+        log(f"⚠️ Claude: {e.status_code} {str(e)[:150]}")
+    except Exception as e:
+        log(f"⚠️ Claude: {type(e).__name__} after {time.time() - t:.1f}s")
+    return "⚠️ The AI service is busy right now. Please try again in a few minutes."
+
+
+def generate(prompt):
+    return generate_claude(prompt) if PROVIDER == "claude" else generate_gemini(prompt)
 
 
 # ---------- 检索 + 回答 ----------
@@ -260,8 +303,11 @@ Rules:
 
 [Question]
 {question}"""
+    reply = generate(prompt)
+    if reply.startswith("⚠️"):          # AI failed: don't show sources
+        return reply
     sources = "\n".join(f"[{i+1}] {h['file']} — page {h['page']}" for i, h in enumerate(hits))
-    return f"{generate(prompt)}\n\n---\n**📄 Sources**\n{sources}"
+    return f"{reply}\n\n---\n**📄 Sources**\n{sources}"
 
 
 # ---------- 网页界面 ----------
