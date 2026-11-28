@@ -469,6 +469,11 @@ def list_files():
     return "Indexed: " + (", ".join(names) if names else "(none yet)")
 
 
+import inspect
+# Gradio 5 needs type="messages"; Gradio 6 removed the option (messages is the only mode)
+CHAT_KW = {"type": "messages"} if "type" in inspect.signature(gr.ChatInterface.__init__).parameters else {}
+
+
 def chat(message, history):
     text, chart = answer(message)
     if chart:
@@ -485,7 +490,7 @@ with gr.Blocks(title=TITLE) as demo:
     with gr.Row():
         live = gr.Textbox(label="Server status (latest step)", value=lambda: STATUS["text"], lines=1, scale=4)
         gr.Button("🔄 Refresh status", scale=1).click(lambda: STATUS["text"], outputs=live)
-    gr.ChatInterface(fn=chat, type="messages", examples=["What is this document about?",
+    gr.ChatInterface(fn=chat, **CHAT_KW, examples=["What is this document about?",
                                         "List the key points.",
                                         "这份文件的重点是什么？",
                                         "Plot the revenue from 2021 to 2025"])
