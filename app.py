@@ -217,11 +217,16 @@ def generate_claude(prompt):
     """Ask Claude for an answer (the SDK retries busy errors twice by itself)."""
     t = time.time()
     try:
-        msg = claude.messages.create(model=CLAUDE_MODEL, max_tokens=1500,
+        msg = claude.messages.create(model=CLAUDE_MODEL, max_tokens=4000,
                                      messages=[{"role": "user", "content": prompt}])
-        text = "".join(b.text for b in msg.content if b.type == "text")
+        text = "".join(b.text for b in msg.content if b.type == "text").strip()
         log(f"🤖 {CLAUDE_MODEL}: answered in {time.time() - t:.1f}s "
-            f"({msg.usage.input_tokens} in / {msg.usage.output_tokens} out tokens)")
+            f"({msg.usage.input_tokens} in / {msg.usage.output_tokens} out tokens, "
+            f"stop={msg.stop_reason}, {len(text)} chars, blocks={[b.type for b in msg.content]})")
+        if not text:
+            return "⚠️ The AI returned an empty answer. Please try asking again."
+        if msg.stop_reason == "max_tokens":
+            text += "\n\n*(Answer was cut off because it was too long.)*"
         return text
     except anthropic.AuthenticationError:
         log("⚠️ Claude: API key rejected (check ANTHROPIC_API_KEY)")
@@ -341,24 +346,88 @@ def multi_search(question):
     return mixed, len(queries)
 
 
+# ---------- Charts: the AI gives the numbers, the server draws the picture ----------
+import re, json, uuid, tempfile
+import matplotlib
+matplotlib.use("Agg")                     # draw without a screen
+import matplotlib.pyplot as plt
+
+CHART_WORDS = re.compile(r"plot|graph|chart|grafik|diagram|visuali[sz]|trend|图|趋势", re.I)
+CHART_DIR = os.path.join(tempfile.gettempdir(), "rag_charts")
+os.makedirs(CHART_DIR, exist_ok=True)
+CHART_RULE = """
+6. The user wants a chart. First give the answer with a markdown table. Then, at the very end, add ONE block
+   exactly like this (numbers only, null if a value is not in the documents, all values in the same unit):
+```chart
+{"title": "Revenue 2021-2025", "type": "line", "unit": "Rp trillion",
+ "x": ["2021", "2022"], "series": [{"name": "Revenue", "values": [10.5, 12.1]}]}
+```
+   Use "type": "bar" for comparing categories, "line" for values over time."""
+
+
+def draw_chart(reply):
+    """Find the ```chart block, draw it as a PNG, and return (text without the block, png path or None)."""
+    m = re.search(r"```chart\s*(\{.*?\})\s*```", reply, re.S)
+    if not m:
+        return reply, None
+    text = (reply[:m.start()] + reply[m.end():]).strip()
+    try:
+        spec = json.loads(m.group(1))
+        x = [str(v) for v in spec["x"]]
+        fig, ax = plt.subplots(figsize=(8, 4.5), dpi=120)
+        series = spec["series"]
+        for i, s in enumerate(series):
+            vals = [float("nan") if v is None else float(v) for v in s["values"]]
+            if spec.get("type") == "bar":
+                w = 0.8 / len(series)
+                pos = [j + (i - (len(series) - 1) / 2) * w for j in range(len(x))]
+                bars = ax.bar(pos, vals, w, label=s.get("name"))
+                ax.bar_label(bars, fmt="%.2f", fontsize=8)
+            else:
+                ax.plot(range(len(x)), vals, marker="o", linewidth=2, label=s.get("name"))
+                for j, v in enumerate(vals):
+                    if v == v:  # skip missing
+                        ax.annotate(f"{v:,.2f}", (j, v), textcoords="offset points", xytext=(0, 7),
+                                    ha="center", fontsize=8)
+        ax.set_xticks(range(len(x)), x)
+        ax.set_title(spec.get("title", ""))
+        ax.set_ylabel(spec.get("unit", ""))
+        ax.grid(alpha=0.3)
+        if len(series) > 1:
+            ax.legend()
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+        fig.tight_layout()
+        path = os.path.join(CHART_DIR, f"{uuid.uuid4().hex}.png")
+        fig.savefig(path)
+        plt.close(fig)
+        log(f"📊 chart drawn: {spec.get('title', '')} ({len(x)} points)")
+        return text, path
+    except Exception as e:
+        log(f"⚠️ chart failed: {type(e).__name__}: {e}")
+        return text + "\n\n*(Could not draw the chart for this answer.)*", None
+
+
 def answer(question):
     if col.count() == 0:
-        return "📂 No documents yet. Please upload a PDF above."
+        return "📂 No documents yet. Please upload a PDF above.", None
     t = time.time()
     hits, n_queries = multi_search(question)
     log(f"🔎 question: {question[:60]!r} → {len(hits)} matching chunks in {time.time() - t:.2f}s")
     if not hits:
-        return "I couldn't find this in the documents. Try asking in a different way."
+        return "I couldn't find this in the documents. Try asking in a different way.", None
     hits = expand_to_pages(hits, max_pages=min(12, max(MAX_PAGES, 2 * n_queries)))
     log(f"📄 sending {len(hits)} full pages: " + ", ".join(f"p{h['page']}" for h in hits))
     context = "\n\n".join(f"[{i+1}] (Source: {h['file']} p.{h['page']})\n{h['text']}"
                           for i, h in enumerate(hits))
+    chart_rule = CHART_RULE if CHART_WORDS.search(question) else ""
     prompt = f"""You are an assistant that answers ONLY from the documents below.
 Rules:
 1. Use only the information in [Documents]. Do not use outside knowledge.
 2. If the answer is not in the documents, say it is not mentioned in the documents.
 3. Put the source number after each key point, e.g. [1].
 4. Reply in the same language as the question.
+5. Format with plain text, bullet points and markdown tables only. Never output HTML or SVG.{chart_rule}
 
 [Documents]
 {context}
@@ -367,9 +436,10 @@ Rules:
 {question}"""
     reply = generate(prompt)
     if reply.startswith("⚠️"):          # AI failed: don't show sources
-        return reply
+        return reply, None
+    reply, chart = draw_chart(reply)
     sources = "\n".join(f"[{i+1}] {h['file']} — page {h['page']}" for i, h in enumerate(hits))
-    return f"{reply}\n\n---\n**📄 Sources**\n{sources}"
+    return f"{reply}\n\n---\n**📄 Sources**\n{sources}", chart
 
 
 # ---------- 网页界面 ----------
@@ -400,7 +470,10 @@ def list_files():
 
 
 def chat(message, history):
-    return answer(message)
+    text, chart = answer(message)
+    if chart:
+        return [text, gr.Image(value=chart, show_label=False)]   # answer + chart picture
+    return text
 
 
 with gr.Blocks(title=TITLE) as demo:
@@ -412,8 +485,9 @@ with gr.Blocks(title=TITLE) as demo:
     with gr.Row():
         live = gr.Textbox(label="Server status (latest step)", value=lambda: STATUS["text"], lines=1, scale=4)
         gr.Button("🔄 Refresh status", scale=1).click(lambda: STATUS["text"], outputs=live)
-    gr.ChatInterface(fn=chat, examples=["What is this document about?",
+    gr.ChatInterface(fn=chat, type="messages", examples=["What is this document about?",
                                         "List the key points.",
-                                        "这份文件的重点是什么？"])
+                                        "这份文件的重点是什么？",
+                                        "Plot the revenue from 2021 to 2025"])
 
 demo.launch(server_name="0.0.0.0", server_port=7860)
