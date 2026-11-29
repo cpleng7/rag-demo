@@ -34,10 +34,12 @@ TITLE = "📚 AI Document Assistant"      # 网页标题，可换成你的品牌
 PROVIDER = os.environ.get("LLM_PROVIDER", "gemini").lower()   # "claude" or "gemini"
 MODEL = os.environ.get("MODEL", "gemini-3.8-flash")            # Gemini model
 CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-haiku-5-5")  # Claude model
-CHUNK_SIZE = 500
-OVERLAP = 100
+CHUNK_SIZE = 1200                      # bigger chunks: fewer to embed, more context each
+OVERLAP = 150
 MAX_DISTANCE = 0.75                    # 越小越严格
-PDF_DIR = "pdfs"                       # 放在 Space 这个文件夹的 PDF 会在启动时自动索引
+PDF_DIR = "pdfs"                       # all uploaded documents live here (PDF, Word, Excel, PowerPoint, text)
+SUPPORTED = (".pdf", ".docx", ".xlsx", ".xlsm", ".csv", ".pptx", ".txt", ".md")
+OLD_FORMATS = {".doc": ".docx", ".xls": ".xlsx", ".ppt": ".pptx"}
 # =====================================
 
 os.makedirs(PDF_DIR, exist_ok=True)
@@ -76,7 +78,8 @@ def embed(texts):
 
 # ---------- Vector database (saved on disk, survives restarts) ----------
 db = chromadb.PersistentClient(path="chroma_db")
-col = db.get_or_create_collection("docs_local", metadata={"hnsw:space": "cosine"})
+col = db.get_or_create_collection("docs_v13", metadata={"hnsw:space": "cosine"})   # new format: markdown chunks
+DONE_FILE = os.path.join("chroma_db", "indexed_files.json")   # files that finished indexing completely
 
 
 def split_text(text, size=CHUNK_SIZE, overlap=OVERLAP):
@@ -94,35 +97,176 @@ def split_text(text, size=CHUNK_SIZE, overlap=OVERLAP):
     return [p for p in pieces if p]
 
 
+import json as _json
+
+
+def _done():
+    try:
+        with open(DONE_FILE) as fh:
+            return _json.load(fh)
+    except Exception:
+        return {}
+
+
+def _mark_done(name, n):
+    d = _done()
+    d[name] = n
+    with open(DONE_FILE, "w") as fh:
+        _json.dump(d, fh)
+
+
+def _unmark(name):
+    d = _done()
+    d.pop(name, None)
+    with open(DONE_FILE, "w") as fh:
+        _json.dump(d, fh)
+
+
 def is_indexed(name):
-    return len(col.get(where={"file": name}, limit=1)["ids"]) > 0
+    """Only counts as indexed if the job FINISHED. Half-finished files are cleaned up and redone."""
+    if name in _done():
+        return True
+    if col.get(where={"file": name}, limit=1)["ids"]:
+        log(f"🔧 {name}: indexing was not finished last time, starting again")
+        col.delete(where={"file": name})
+    return False
+
+
+# ---------- Readers: every format becomes markdown "pages" ----------
+def _md_table(rows):
+    rows = [["" if c is None else str(c).replace("\n", " ").replace("|", "/") for c in r] for r in rows]
+    rows = [r for r in rows if any(c.strip() for c in r)]
+    if not rows:
+        return ""
+    w = max(len(r) for r in rows)
+    rows = [r + [""] * (w - len(r)) for r in rows]
+    out = ["| " + " | ".join(rows[0]) + " |", "|" + "---|" * w]
+    out += ["| " + " | ".join(r) + " |" for r in rows[1:]]
+    return "\n".join(out)
+
+
+def read_pdf(path, progress=None):
+    """PDF -> markdown per page (keeps tables and headings). Falls back to plain text if needed."""
+    try:
+        import pymupdf, pymupdf4llm
+        n = pymupdf.open(path).page_count
+        name = os.path.basename(path)
+        for start in range(0, n, 20):                       # 20 pages at a time keeps memory low
+            batch = list(range(start, min(start + 20, n)))
+            for k, page in enumerate(pymupdf4llm.to_markdown(path, pages=batch, page_chunks=True,
+                                                             use_ocr=False, show_progress=False)):
+                yield batch[k] + 1, f"page {batch[k] + 1}", page["text"]
+            log(f"📖 {name}: converted page {batch[-1] + 1}/{n} to markdown")
+            if progress:
+                progress(0.4 * (batch[-1] + 1) / n, desc=f"Reading {name}: page {batch[-1] + 1}/{n}")
+    except ImportError:
+        for i, page in enumerate(PdfReader(path).pages, start=1):
+            yield i, f"page {i}", page.extract_text() or ""
+
+
+def read_docx(path, progress=None):
+    """Word -> markdown (headings, paragraphs, tables in order). Split into ~3000-char 'sections'."""
+    import docx
+    d = docx.Document(path)
+    blocks = []
+    for el in d.element.body.iterchildren():
+        tag = el.tag.rsplit("}", 1)[-1]
+        if tag == "p":
+            p = docx.text.paragraph.Paragraph(el, d)
+            t = p.text.strip()
+            if not t:
+                continue
+            style = (p.style.name or "").lower() if p.style is not None else ""
+            if style.startswith("heading"):
+                level = "".join(ch for ch in style if ch.isdigit()) or "1"
+                t = "#" * min(int(level), 6) + " " + t
+            blocks.append(t)
+        elif tag == "tbl":
+            tb = docx.table.Table(el, d)
+            blocks.append(_md_table([[c.text for c in r.cells] for r in tb.rows]))
+    yield from _group(blocks, "section")
+
+
+def read_pptx(path, progress=None):
+    """PowerPoint -> one markdown 'page' per slide."""
+    import pptx
+    for i, slide in enumerate(pptx.Presentation(path).slides, start=1):
+        parts = []
+        for sh in slide.shapes:
+            if sh.has_text_frame and sh.text_frame.text.strip():
+                parts.append(sh.text_frame.text.strip())
+            if getattr(sh, "has_table", False) and sh.has_table:
+                parts.append(_md_table([[c.text for c in r.cells] for r in sh.table.rows]))
+        if slide.has_notes_slide and slide.notes_slide.notes_text_frame.text.strip():
+            parts.append("Notes: " + slide.notes_slide.notes_text_frame.text.strip())
+        yield i, f"slide {i}", "\n\n".join(parts)
+
+
+def read_table_file(path, progress=None):
+    """Excel / CSV -> markdown tables, 40 rows per 'page', header repeated so every chunk makes sense."""
+    import pandas as pd
+    if path.lower().endswith(".csv"):
+        sheets = {"CSV": pd.read_csv(path, dtype=str, keep_default_na=False)}
+    else:
+        sheets = pd.read_excel(path, sheet_name=None, dtype=str, header=None)
+    n = 0
+    for sheet, df in sheets.items():
+        df = df.fillna("")
+        rows = df.values.tolist()
+        header = list(df.columns) if path.lower().endswith(".csv") else (rows.pop(0) if rows else [])
+        for start in range(0, max(len(rows), 1), 40):
+            n += 1
+            part = rows[start:start + 40]
+            label = f"sheet '{sheet}' rows {start + 1}-{start + len(part)}"
+            yield n, label, f"## {sheet}\n\n" + _md_table([header] + part)
+
+
+def read_text(path, progress=None):
+    with open(path, encoding="utf-8", errors="ignore") as fh:
+        yield from _group(fh.read().split("\n\n"), "section")
+
+
+def _group(blocks, word, size=3000):
+    """Join small blocks into 'pages' of about `size` characters."""
+    page, buf, n = 1, [], 0
+    for b in blocks:
+        buf.append(b)
+        n += len(b)
+        if n >= size:
+            yield page, f"{word} {page}", "\n\n".join(buf)
+            page, buf, n = page + 1, [], 0
+    if buf:
+        yield page, f"{word} {page}", "\n\n".join(buf)
+
+
+READERS = {".pdf": read_pdf, ".docx": read_docx, ".pptx": read_pptx, ".xlsx": read_table_file,
+           ".xlsm": read_table_file, ".csv": read_table_file, ".txt": read_text, ".md": read_text}
 
 
 def index_pdf(path, progress=None):
-    """Read a PDF, split it into chunks, embed them and store them. Reports progress at every step."""
+    """Read any supported document, split it into chunks, embed them and store them."""
     name = os.path.basename(path)
+    ext = os.path.splitext(name)[1].lower()
+    if ext in OLD_FORMATS:
+        return f"⚠️ {name}: old {ext} format. Please save it as {OLD_FORMATS[ext]} and upload again."
+    if ext not in READERS:
+        return f"⚠️ {name}: file type {ext} is not supported"
     if is_indexed(name):
         msg = f"⏭️ {name}: already indexed"
         log(msg)
         return msg
 
     t0 = time.time()
-    reader = PdfReader(path)
-    n_pages = len(reader.pages)
-    log(f"📖 {name}: reading {n_pages} pages")
+    log(f"📖 {name}: reading")
     texts, metas, ids = [], [], []
-    for page_no, page in enumerate(reader.pages, start=1):
-        for j, piece in enumerate(split_text((page.extract_text() or "").strip())):
+    for page_no, label, text in READERS[ext](path, progress):
+        for j, piece in enumerate(split_text((text or "").strip())):
             texts.append(piece)
-            metas.append({"file": name, "page": page_no})
+            metas.append({"file": name, "page": page_no, "loc": label})
             ids.append(f"{name}|p{page_no}|{j}")
-        if page_no % 20 == 0 or page_no == n_pages:
-            log(f"📖 {name}: read page {page_no}/{n_pages} ({len(texts)} chunks so far)")
-            if progress:
-                progress(0.3 * page_no / n_pages, desc=f"Reading {name}: page {page_no}/{n_pages}")
 
     if not texts:
-        return f"⚠️ {name}: no text found (scanned PDF needs OCR)"
+        return f"⚠️ {name}: no text found (a scanned PDF needs OCR)"
 
     total = len(texts)
     log(f"🧮 {name}: embedding {total} chunks")
@@ -132,14 +276,16 @@ def index_pdf(path, progress=None):
         done = len(vectors)
         speed = done / max(time.time() - t1, 0.001)
         eta = (total - done) / max(speed, 0.001)
-        log(f"🧮 {name}: embedded {done}/{total} ({done * 100 // total}%), "
-            f"{speed:.0f} chunks/s, about {eta / 60:.1f} min left")
+        if (i // BATCH) % 5 == 0 or done == total:
+            log(f"🧮 {name}: embedded {done}/{total} ({done * 100 // total}%), "
+                f"{speed:.1f} chunks/s, about {eta / 60:.1f} min left")
         if progress:
-            progress(0.3 + 0.7 * done / total, desc=f"Embedding {name}: {done}/{total} chunks")
+            progress(0.4 + 0.6 * done / total, desc=f"Embedding {name}: {done}/{total} chunks")
 
     for i in range(0, total, 1000):
         col.add(ids=ids[i:i + 1000], documents=texts[i:i + 1000],
                 embeddings=vectors[i:i + 1000], metadatas=metas[i:i + 1000])
+    _mark_done(name, total)                       # only now does it count as "indexed"
     msg = f"✅ {name}: {total} chunks in {(time.time() - t0) / 60:.1f} min"
     log(msg)
     return msg
@@ -148,8 +294,8 @@ def index_pdf(path, progress=None):
 def index_existing_pdfs():
     """Index PDFs already in the folder (e.g. after a restart) without blocking the web page."""
     with INDEX_LOCK:
-        files = sorted(f for f in os.listdir(PDF_DIR) if f.lower().endswith(".pdf"))
-        log(f"Startup: {len(files)} PDF(s) in '{PDF_DIR}'")
+        files = sorted(f for f in os.listdir(PDF_DIR) if f.lower().endswith(SUPPORTED))
+        log(f"Startup: {len(files)} document(s) in '{PDF_DIR}'")
         for f in files:
             try:
                 index_pdf(os.path.join(PDF_DIR, f))
@@ -257,24 +403,44 @@ def keyword_index():
     n = col.count()
     if BM25["count"] != n:
         t = time.time()
-        data = col.get(include=["documents"])
-        BM25["ids"] = data["ids"]
-        BM25["index"] = BM25Okapi([tokenize(d) for d in data["documents"]])
+        ids, docs = [], []
+        for off in range(0, n, 5000):                # read in batches (big databases hit a limit otherwise)
+            data = col.get(include=["documents"], limit=5000, offset=off)
+            ids += data["ids"]
+            docs += data["documents"]
+        BM25["ids"] = ids
+        BM25["index"] = BM25Okapi([tokenize(d) for d in docs])
         BM25["count"] = n
         log(f"🔤 keyword index built: {n} chunks in {time.time() - t:.1f}s")
     return BM25
 
-def search(question, k=10, pool=30):
+def file_for_year(query):
+    """'pendapatan usaha 2023' -> the 2023 annual report, if we have one."""
+    years = re.findall(r"\b(20\d\d)\b", query)
+    if len(years) != 1:
+        return None
+    files = sorted(f for f in os.listdir(PDF_DIR) if years[0] in f)
+    return files[0] if len(files) == 1 else None
+
+
+def search(question, k=10, pool=30, file=None):
+    """Hybrid search. If file is given, only search inside that one PDF."""
     if col.count() == 0:
         return []
     # 1) meaning search
-    res = col.query(query_embeddings=embed([question]), n_results=min(pool, col.count()))
+    res = col.query(query_embeddings=embed([question]), n_results=min(pool, col.count()),
+                    where={"file": file} if file else None)
     vec_ids = [i for i, d in zip(res["ids"][0], res["distances"][0]) if d <= MAX_DISTANCE]
     # 2) keyword search
     kw = keyword_index()
     scores = kw["index"].get_scores(tokenize(question))
-    top = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[:pool]
-    kw_ids = [kw["ids"][i] for i in top if scores[i] > 0]
+    order = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
+    kw_ids = []
+    for i in order:
+        if scores[i] <= 0 or len(kw_ids) >= pool:
+            break
+        if file is None or kw["ids"][i].startswith(file + "|"):
+            kw_ids.append(kw["ids"][i])
     # 3) merge both lists (Reciprocal Rank Fusion): chunks high in either list win
     rrf = {}
     for ranked in (vec_ids, kw_ids):
@@ -285,12 +451,13 @@ def search(question, k=10, pool=30):
         return []
     got = col.get(ids=best, include=["documents", "metadatas"])
     by_id = {i: (d, m) for i, d, m in zip(got["ids"], got["documents"], got["metadatas"])}
-    log(f"   meaning={len(vec_ids)} keyword={len(kw_ids)} → using top {len(best)}")
+    log(f"   meaning={len(vec_ids)} keyword={len(kw_ids)} → using top {len(best)}"
+        + (f" (only in {file})" if file else ""))
     return [{"text": by_id[c][0], "file": by_id[c][1]["file"], "page": by_id[c][1]["page"]} for c in best]
 
 
 MAX_PAGES = 6            # how many whole pages to give the AI
-PAGE_CHARS = 4000        # cap per page (keeps cost low)
+PAGE_CHARS = 6000        # cap per page (keeps cost low)
 
 def expand_to_pages(hits, max_pages=MAX_PAGES):
     """A hit is a small piece of a page. Give the AI the WHOLE page instead,
@@ -302,10 +469,11 @@ def expand_to_pages(hits, max_pages=MAX_PAGES):
             pages.append(key)
     out = []
     for f, p in pages[:max_pages]:
-        got = col.get(where={"$and": [{"file": f}, {"page": p}]}, include=["documents"])
+        got = col.get(where={"$and": [{"file": f}, {"page": p}]}, include=["documents", "metadatas"])
         parts = sorted(zip(got["ids"], got["documents"]), key=lambda x: int(x[0].rsplit("|", 1)[1]))
-        text = " ".join(d for _, d in parts)[:PAGE_CHARS]
-        out.append({"text": text, "file": f, "page": p})
+        text = "\n".join(d for _, d in parts)[:PAGE_CHARS]
+        loc = (got["metadatas"][0] or {}).get("loc", f"page {p}") if got["metadatas"] else f"page {p}"
+        out.append({"text": text, "file": f, "page": p, "loc": loc})
     return out
 
 
@@ -321,10 +489,14 @@ def plan_queries(question):
             "reports, mostly in Indonesian, some in English.\n"
             "Split the question below into at most 6 short search queries, one per line, nothing else. "
             "Make one query per year, company, or topic the question covers, and use the words the "
-            "report itself would use, in Indonesian AND English (e.g. 'pendapatan usaha 2022 revenue'). "
+            "report itself would use, in Indonesian AND English (e.g. 'ikhtisar keuangan pendapatan usaha "
+            "konsolidasian 2022 revenue'). Put exactly one year in a query that is about one year. "
+            "For financial numbers, aim for the group's consolidated figures (ikhtisar keuangan, "
+            "laporan laba rugi konsolidasian), not subsidiaries. "
             "If the question is simple, return just one query.\n\nQuestion: " + question}])
         text = "".join(b.text for b in msg.content if b.type == "text")
-        queries = [q.strip(" -•*0123456789.").strip() for q in text.splitlines() if q.strip()][:6]
+        # remove list markers like "1." or "-" at the START only (keep years at the end!)
+        queries = [re.sub(r"^\s*(?:\d+[.)]|[-•*])\s*", "", q).strip() for q in text.splitlines() if q.strip()][:6]
         log(f"🧭 planned {len(queries)} searches in {time.time() - t:.1f}s: {queries}")
         return queries or [question]
     except Exception as e:
@@ -336,8 +508,8 @@ def multi_search(question):
     """Run every planned search and mix the results so each part of the question gets pages."""
     queries = plan_queries(question)
     if len(queries) == 1:
-        return search(queries[0]), 1
-    results = [search(q, k=4) for q in queries]
+        return search(queries[0], file=file_for_year(queries[0])), 1
+    results = [search(q, k=4, file=file_for_year(q)) for q in queries]   # a year → search that year's report
     mixed = []
     for i in range(max(len(r) for r in results)):    # take the 1st of each, then the 2nd of each...
         for r in results:
@@ -356,7 +528,7 @@ CHART_WORDS = re.compile(r"plot|graph|chart|grafik|diagram|visuali[sz]|trend|图
 CHART_DIR = os.path.join(tempfile.gettempdir(), "rag_charts")
 os.makedirs(CHART_DIR, exist_ok=True)
 CHART_RULE = """
-6. The user wants a chart. First give the answer with a markdown table. Then, at the very end, add ONE block
+7. The user wants a chart. First give the answer with a markdown table. Then, at the very end, add ONE block
    exactly like this (numbers only, null if a value is not in the documents, all values in the same unit):
 ```chart
 {"title": "Revenue 2021-2025", "type": "line", "unit": "Rp trillion",
@@ -418,7 +590,7 @@ def answer(question):
         return "I couldn't find this in the documents. Try asking in a different way.", None
     hits = expand_to_pages(hits, max_pages=min(12, max(MAX_PAGES, 2 * n_queries)))
     log(f"📄 sending {len(hits)} full pages: " + ", ".join(f"p{h['page']}" for h in hits))
-    context = "\n\n".join(f"[{i+1}] (Source: {h['file']} p.{h['page']})\n{h['text']}"
+    context = "\n\n".join(f"[{i+1}] (Source: {h['file']}, {h.get('loc', 'page ' + str(h['page']))})\n{h['text']}"
                           for i, h in enumerate(hits))
     chart_rule = CHART_RULE if CHART_WORDS.search(question) else ""
     prompt = f"""You are an assistant that answers ONLY from the documents below.
@@ -427,7 +599,11 @@ Rules:
 2. If the answer is not in the documents, say it is not mentioned in the documents.
 3. Put the source number after each key point, e.g. [1].
 4. Reply in the same language as the question.
-5. Format with plain text, bullet points and markdown tables only. Never output HTML or SVG.{chart_rule}
+5. Numbers must belong to the company the question asks about. If no company is named, use the
+   parent company / group CONSOLIDATED figures. Annual reports also contain subsidiaries' figures:
+   never use a subsidiary's number for the parent. If only a subsidiary's figure is found, say so clearly.
+   Always state the unit (e.g. Rp trillion) and convert all years to the same unit.
+6. Format with plain text, bullet points and markdown tables only. Never output HTML or SVG.{chart_rule}
 
 [Documents]
 {context}
@@ -438,7 +614,7 @@ Rules:
     if reply.startswith("⚠️"):          # AI failed: don't show sources
         return reply, None
     reply, chart = draw_chart(reply)
-    sources = "\n".join(f"[{i+1}] {h['file']} — page {h['page']}" for i, h in enumerate(hits))
+    sources = "\n".join(f"[{i+1}] {h['file']} — {h.get('loc', 'page ' + str(h['page']))}" for i, h in enumerate(hits))
     return f"{reply}\n\n---\n**📄 Sources**\n{sources}", chart
 
 
@@ -465,7 +641,7 @@ def handle_upload(files, progress=gr.Progress()):
 
 
 def list_files():
-    names = sorted(f for f in os.listdir(PDF_DIR) if f.lower().endswith(".pdf"))
+    names = sorted(f for f in os.listdir(PDF_DIR) if f.lower().endswith(SUPPORTED))
     return "Indexed: " + (", ".join(names) if names else "(none yet)")
 
 
@@ -482,9 +658,10 @@ def chat(message, history):
 
 
 with gr.Blocks(title=TITLE) as demo:
-    gr.Markdown(f"# {TITLE}\nUpload your PDFs and ask questions. Every answer shows the page it came from.")
-    with gr.Accordion("📤 Upload PDF", open=True):
-        uploader = gr.File(file_count="multiple", file_types=[".pdf"], label="Choose PDF files")
+    gr.Markdown(f"# {TITLE}\nUpload your documents (PDF, Word, Excel, PowerPoint, text) and ask questions. Every answer shows where it came from.")
+    with gr.Accordion("📤 Upload documents", open=True):
+        uploader = gr.File(file_count="multiple", file_types=list(SUPPORTED) + list(OLD_FORMATS),
+                            label="Choose files: PDF, Word (.docx), Excel (.xlsx/.csv), PowerPoint (.pptx), text")
         status = gr.Textbox(label="Status", value=list_files(), lines=3)
         uploader.upload(handle_upload, inputs=uploader, outputs=status)
     with gr.Row():

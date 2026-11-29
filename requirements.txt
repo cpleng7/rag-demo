@@ -6,3 +6,8 @@ sentence-transformers
 rank-bm25
 anthropic
 matplotlib
+pymupdf4llm
+python-docx
+python-pptx
+openpyxl
+pandas
