@@ -30,7 +30,10 @@ from google.genai import errors
 from pypdf import PdfReader
 
 # ========= 设置（以后只改这里） =========
-TITLE = "📚 AI Document Assistant"      # 网页标题，可换成你的品牌名
+TITLE = os.environ.get("APP_TITLE", "📚 AI Document Assistant")   # brand name per client
+SUBTITLE = os.environ.get("APP_SUBTITLE", "Upload your documents (PDF, Word, Excel, PowerPoint, text) and ask questions. Every answer shows where it came from.")
+APP_USERS = os.environ.get("APP_USERS", "")          # "alice:pass1,bob:pass2" -> login required
+KPI_MODEL = os.environ.get("KPI_MODEL", "claude-sonnet-5-5")   # more careful model for dashboard numbers
 PROVIDER = os.environ.get("LLM_PROVIDER", "gemini").lower()   # "claude" or "gemini"
 MODEL = os.environ.get("MODEL", "gemini-3.8-flash")            # Gemini model
 CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-haiku-5-5")  # Claude model
@@ -69,6 +72,9 @@ from sentence_transformers import SentenceTransformer
 EMBED_MODEL = os.environ.get("EMBED_MODEL", "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2")
 print("Loading embedding model:", EMBED_MODEL)
 _embedder = SentenceTransformer(EMBED_MODEL, device="cpu")
+if os.environ.get("EMBED_MAX_TOKENS"):                # read more of each chunk (needs a re-index to take effect)
+    _embedder.max_seq_length = int(os.environ["EMBED_MAX_TOKENS"])
+print("Embedding reads up to", getattr(_embedder, "max_seq_length", "?"), "tokens per chunk", flush=True)
 
 
 def embed(texts):
@@ -352,27 +358,56 @@ def generate_gemini(prompt):
 
 # ---------- Claude ----------
 claude = None
-if PROVIDER == "claude":
+if PROVIDER == "claude" or os.environ.get("ANTHROPIC_API_KEY"):
     import anthropic
     claude = anthropic.Anthropic(api_key=os.environ.get("ANTHROPIC_API_KEY", ""),
                                  timeout=GEN_TIMEOUT_S, max_retries=2)
     print("Answer model: Claude", CLAUDE_MODEL, flush=True)
 
 
-def generate_claude(prompt):
-    """Ask Claude for an answer (the SDK retries busy errors twice by itself)."""
+import re
+RUNAWAY = re.compile(r"(.{1,30}?)\1{15,}", re.S)     # the same few characters repeated 15+ times
+
+
+def clean_runaway(text):
+    """Small models sometimes get stuck repeating '|---|---|...' forever. Cut the loop short."""
+    fixed = RUNAWAY.sub(lambda m: m.group(1) * 3, text)
+    lines = []
+    for line in fixed.splitlines():
+        if len(line) > 300 and set(line.strip()) <= set("|-: "):
+            line = "|---" * 6 + "|"                       # a broken table divider: make it sane
+        lines.append(line)
+    return "\n".join(lines), fixed != text
+
+
+def _ask_claude(prompt, max_tokens):
     t = time.time()
+    msg = claude.messages.create(model=CLAUDE_MODEL, max_tokens=max_tokens,
+                                 messages=[{"role": "user", "content": prompt}])
+    text = "".join(b.text for b in msg.content if b.type == "text").strip()
+    text, looped = clean_runaway(text)
+    log(f"🤖 {CLAUDE_MODEL}: answered in {time.time() - t:.1f}s "
+        f"({msg.usage.input_tokens} in / {msg.usage.output_tokens} out tokens, "
+        f"stop={msg.stop_reason}, {len(text)} chars, blocks={[b.type for b in msg.content]}"
+        + (", ⚠️ repetition loop removed" if looped else "") + ")")
+    return text, msg.stop_reason, looped
+
+
+def generate_claude(prompt):
+    """Ask Claude for an answer. If it gets stuck in a loop or runs out of room, try once more, shorter."""
     try:
-        msg = claude.messages.create(model=CLAUDE_MODEL, max_tokens=4000,
-                                     messages=[{"role": "user", "content": prompt}])
-        text = "".join(b.text for b in msg.content if b.type == "text").strip()
-        log(f"🤖 {CLAUDE_MODEL}: answered in {time.time() - t:.1f}s "
-            f"({msg.usage.input_tokens} in / {msg.usage.output_tokens} out tokens, "
-            f"stop={msg.stop_reason}, {len(text)} chars, blocks={[b.type for b in msg.content]})")
+        text, stop, looped = _ask_claude(prompt, 8000)
+        if looped or stop == "max_tokens":
+            log("🔁 answer was too long or looped: asking again for a shorter answer")
+            text2, stop2, looped2 = _ask_claude(
+                prompt + "\n\nIMPORTANT: Keep the answer short (under 600 words). Tables: at most 6 columns "
+                         "and 12 rows. Write each table divider row exactly once.", 4000)
+            if text2 and not looped2:
+                text, stop = text2, stop2
         if not text:
             return "⚠️ The AI returned an empty answer. Please try asking again."
-        if msg.stop_reason == "max_tokens":
-            text += "\n\n*(Answer was cut off because it was too long.)*"
+        if stop == "max_tokens":
+            text += "\n\n*(Answer was cut off because it was too long. Try asking for one part at a time.)*"
         return text
     except anthropic.AuthenticationError:
         log("⚠️ Claude: API key rejected (check ANTHROPIC_API_KEY)")
@@ -380,7 +415,7 @@ def generate_claude(prompt):
     except anthropic.APIStatusError as e:
         log(f"⚠️ Claude: {e.status_code} {str(e)[:150]}")
     except Exception as e:
-        log(f"⚠️ Claude: {type(e).__name__} after {time.time() - t:.1f}s")
+        log(f"⚠️ Claude: {type(e).__name__}: {str(e)[:150]}")
     return "⚠️ The AI service is busy right now. Please try again in a few minutes."
 
 
@@ -477,23 +512,24 @@ def expand_to_pages(hits, max_pages=MAX_PAGES, big=()):
     return out
 
 
-def plan_queries(question):
-    """Ask the AI to split a big question into small searches.
-    e.g. 'revenue 2021 to 2025' -> one search per year. Simple questions stay as one search."""
-    if PROVIDER != "claude":
+def plan_queries(question, history=""):
+    """Ask the AI to turn the question (and the chat so far) into small searches.
+    e.g. 'revenue 2021 to 2025' -> one search per year; 'and 2024?' -> uses the previous question."""
+    if claude is None:
         return [question]
     t = time.time()
     try:
         msg = claude.messages.create(model=CLAUDE_MODEL, max_tokens=300, messages=[{"role": "user", "content":
-            "You write search queries for a document search engine. The documents are company annual "
-            "reports, mostly in Indonesian, some in English.\n"
-            "Split the question below into at most 6 short search queries, one per line, nothing else. "
-            "Make one query per year, company, or topic the question covers, and use the words the "
-            "report itself would use, in Indonesian AND English (e.g. 'ikhtisar keuangan pendapatan usaha "
-            "konsolidasian 2022 revenue'). Put exactly one year in a query that is about one year. "
-            "For financial numbers, aim for the group's consolidated figures (ikhtisar keuangan, "
-            "laporan laba rugi konsolidasian), not subsidiaries. "
-            "If the question is simple, return just one query.\n\nQuestion: " + question}])
+            "You write search queries for a search engine over a company's own documents (reports, manuals, "
+            "policies, spreadsheets). The documents may be in a different language from the question.\n"
+            "Write at most 6 short search queries, one per line, nothing else. Make one query per year, "
+            "company, product or topic the question covers. Use the words the documents themselves would use, "
+            "and if the documents may be in another language, put the key words in both languages "
+            "(e.g. 'pendapatan usaha revenue 2022'). Put exactly one year in a query that is about one year. "
+            "For financial numbers, aim for consolidated summary figures (financial highlights, income statement). "
+            "If the question is a follow-up (e.g. 'and 2024?', 'why?'), use the conversation to make it complete. "
+            "If the question is simple, return just one query.\n\n"
+            + (f"Conversation so far:\n{history}\n\n" if history else "") + "Question: " + question}])
         text = "".join(b.text for b in msg.content if b.type == "text")
         # remove list markers like "1." or "-" at the START only (keep years at the end!)
         queries = [re.sub(r"^\s*(?:\d+[.)]|[-•*])\s*", "", q).strip() for q in text.splitlines() if q.strip()][:6]
@@ -504,9 +540,9 @@ def plan_queries(question):
         return [question]
 
 
-def multi_search(question):
+def multi_search(question, history=""):
     """Run every planned search and mix the results so each part of the question gets pages."""
-    queries = plan_queries(question)
+    queries = plan_queries(question, history)
     if len(queries) == 1:
         return search(queries[0], file=file_for_year(queries[0])), queries
     results = [search(q, k=4, file=file_for_year(q)) for q in queries]   # a year → search that year's report
@@ -615,14 +651,14 @@ def draw_chart(reply):
         return text + "\n\n*(Could not draw the chart for this answer.)*", None
 
 
-def answer(question):
+def answer(question, history=""):
     if col.count() == 0:
         return "📂 No documents yet. Please upload a PDF above.", None
     t = time.time()
-    hits, queries = multi_search(question)
+    hits, queries = multi_search(question, history)
     n_queries = len(queries)
     big = set()
-    if FIN_WORDS.search(question):                     # a money question: add each report's summary pages first
+    if FIN_WORDS.search(question + " " + " ".join(queries)):                     # a money question: add each report's summary pages first
         files = []
         for q in queries + [question]:
             f = file_for_year(q)
@@ -660,7 +696,7 @@ Rules:
 [Documents]
 {context}
 
-[Question]
+{"[Conversation so far]" + chr(10) + history + chr(10) + chr(10) if history else ""}[Question]
 {question}"""
     reply = generate(prompt)
     if reply.startswith("⚠️"):          # AI failed: don't show sources
@@ -692,36 +728,308 @@ def handle_upload(files, progress=gr.Progress()):
     return "\n".join(logs)
 
 
+def doc_names():
+    return sorted(f for f in os.listdir(PDF_DIR) if f.lower().endswith(SUPPORTED))
+
+
 def list_files():
-    names = sorted(f for f in os.listdir(PDF_DIR) if f.lower().endswith(SUPPORTED))
+    names = doc_names()
     return "Indexed: " + (", ".join(names) if names else "(none yet)")
 
 
+# ---------- File management: delete / re-index without the terminal ----------
+def _forget(name):
+    col.delete(where={"file": name})
+    _unmark(name)
+    HL_CACHE.pop(name, None)
+
+
+def delete_file(name):
+    if not name:
+        return "Pick a file first", gr.Dropdown(choices=doc_names())
+    with INDEX_LOCK:
+        _forget(name)
+        try:
+            os.remove(os.path.join(PDF_DIR, name))
+        except FileNotFoundError:
+            pass
+    log(f"🗑️ {name}: deleted (file and its chunks)")
+    return f"🗑️ Deleted {name}. Total chunks: {col.count()}", gr.Dropdown(choices=doc_names(), value=None)
+
+
+def reindex_file(name, progress=gr.Progress()):
+    if not name:
+        return "Pick a file first"
+    with INDEX_LOCK:
+        _forget(name)
+        msg = index_pdf(os.path.join(PDF_DIR, name), progress)
+    return msg + f"\nTotal chunks: {col.count()}"
+
+
+# ---------- Chat: remembers the last few turns so follow-up questions work ----------
 import inspect
 # Gradio 5 needs type="messages"; Gradio 6 removed the option (messages is the only mode)
 CHAT_KW = {"type": "messages"} if "type" in inspect.signature(gr.ChatInterface.__init__).parameters else {}
 
 
+def _history_text(history, turns=4):
+    """Turn the last few chat messages into plain text (skip pictures and the Sources lists)."""
+    lines = []
+    for m in (history or [])[-turns:]:
+        if isinstance(m, dict):
+            role, content = m.get("role"), m.get("content")
+        elif isinstance(m, (list, tuple)) and len(m) == 2:          # old Gradio pair format
+            lines += [f"User: {m[0]}", f"Assistant: {m[1]}"]
+            continue
+        else:
+            continue
+        if isinstance(content, list):
+            content = " ".join(c.get("text", "") for c in content if isinstance(c, dict))
+        if not isinstance(content, str) or not content.strip():
+            continue
+        content = content.split("\n---\n**📄 Sources**")[0][:800]
+        lines.append(f"{'User' if role == 'user' else 'Assistant'}: {content}")
+    return "\n".join(lines)
+
+
 def chat(message, history):
-    text, chart = answer(message)
+    text, chart = answer(message, _history_text(history))
     if chart:
         return [text, gr.Image(value=chart, show_label=False)]   # answer + chart picture
     return text
 
 
-with gr.Blocks(title=TITLE) as demo:
-    gr.Markdown(f"# {TITLE}\nUpload your documents (PDF, Word, Excel, PowerPoint, text) and ask questions. Every answer shows where it came from.")
-    with gr.Accordion("📤 Upload documents", open=True):
-        uploader = gr.File(file_count="multiple", file_types=list(SUPPORTED) + list(OLD_FORMATS),
-                            label="Choose files: PDF, Word (.docx), Excel (.xlsx/.csv), PowerPoint (.pptx), text")
-        status = gr.Textbox(label="Status", value=list_files(), lines=3)
-        uploader.upload(handle_upload, inputs=uploader, outputs=status)
-    with gr.Row():
-        live = gr.Textbox(label="Server status (latest step)", value=lambda: STATUS["text"], lines=1, scale=4)
-        gr.Button("🔄 Refresh status", scale=1).click(lambda: STATUS["text"], outputs=live)
-    gr.ChatInterface(fn=chat, **CHAT_KW, examples=["What is this document about?",
-                                        "List the key points.",
-                                        "这份文件的重点是什么？",
-                                        "Plot the revenue from 2021 to 2025"])
+# ---------- KPI dashboard: pull key figures once, with the page they came from ----------
+KPI_FILE = os.path.join("chroma_db", "kpis.json")
+KPI_LIST = ["Revenue", "Operating profit", "EBITDA", "Net profit", "Total assets", "Total liabilities",
+            "Total equity", "Operating cash flow", "Capital expenditure", "Dividends"]
 
-demo.launch(server_name="0.0.0.0", server_port=7860)
+
+def _report_year(name):
+    years = re.findall(r"(?:19|20)\d\d", name)
+    return int(years[-1]) if years else 0
+
+
+def _page_text(file, page, cap=12000):
+    g = col.get(where={"$and": [{"file": file}, {"page": page}]}, include=["documents"])
+    parts = sorted(zip(g["ids"], g["documents"]), key=lambda x: int(x[0].rsplit("|", 1)[1]))
+    return "\n".join(d for _, d in parts)[:cap]
+
+
+def _digits(s):
+    return re.sub(r"\D", "", str(s))
+
+
+def _verified(printed, value_bn, text):
+    """Light check: does the number (as printed, or its first digits) appear on the source page?"""
+    page = _digits(text)
+    d = _digits(printed or "").lstrip("0")
+    if len(d) >= 4 and d[:6] in page:
+        return True
+    d2 = _digits(f"{abs(float(value_bn)):.3f}").lstrip("0")[:4]
+    return len(d2) >= 4 and d2 in page
+
+
+def _json_from(text):
+    m = re.search(r"\{.*\}", text, re.S)
+    return json.loads(m.group(0)) if m else {}
+
+
+def extract_kpis(progress=gr.Progress()):
+    """For every report: find its financial summary pages, ask the AI for the KPIs as JSON, check them."""
+    if claude is None:
+        return "⚠️ The dashboard needs a Claude key (ANTHROPIC_API_KEY)."
+    files = [f for f in doc_names() if f.lower().endswith((".pdf", ".xlsx", ".xlsm", ".csv", ".docx"))]
+    rows = []
+    for i, f in enumerate(files):
+        progress(i / max(len(files), 1), desc=f"Reading figures from {f}")
+        pages = highlight_pages(f, n=3)
+        if not pages:                                          # no "financial highlights" page: use search
+            pages = list(dict.fromkeys(h["page"] for h in search(
+                "financial highlights revenue net profit total assets pendapatan laba aset", k=6, file=f)))[:3]
+        texts = {p: _page_text(f, p) for p in pages}
+        if not texts:
+            continue
+        context = "\n\n".join(f"[page {p}]\n{t}" for p, t in texts.items())
+        try:
+            msg = claude.messages.create(model=KPI_MODEL, max_tokens=4000, messages=[{"role": "user", "content":
+                "Extract key financial figures from these report pages. Return ONLY JSON like:\n"
+                '{"company": "...", "currency": "IDR", "kpis": [{"name": "Revenue", "year": 2023, '
+                '"value_bn": 32648.1, "page": 3, "as_printed": "32.648.112"}]}\n'
+                f"Rules: use these names where they fit: {', '.join(KPI_LIST)}. Only ACTUAL results, never "
+                "targets, budgets (RKAP/RJP) or projections. Consolidated group figures only, not subsidiaries. "
+                "Include every year shown in the tables. value_bn = the value in BILLIONS of the currency "
+                "(convert from thousands/millions as the page states); as_printed = the number exactly as "
+                "printed. Skip anything you are unsure about.\n\n" + context}])
+            data = _json_from("".join(b.text for b in msg.content if b.type == "text"))
+        except Exception as e:
+            log(f"⚠️ KPI extraction failed for {f}: {type(e).__name__}: {str(e)[:150]}")
+            continue
+        for k in data.get("kpis", []):
+            try:
+                page = int(k.get("page") or pages[0])
+                ok = _verified(k.get("as_printed"), k["value_bn"], texts.get(page, ""))
+                rows.append({"kpi": str(k["name"]), "year": int(k["year"]), "value_bn": float(k["value_bn"]),
+                             "currency": data.get("currency", ""), "file": f, "page": page, "checked": ok,
+                             "report_year": _report_year(f)})
+            except Exception as e:
+                log(f"⚠️ skipped a figure in {f}: {type(e).__name__} {str(k)[:80]}")
+                continue
+        log(f"📊 {f}: {len(data.get('kpis', []))} figures from pages {pages}")
+    # one value per KPI and year: the most recent report wins (it may restate older years)
+    best = {}
+    for r in sorted(rows, key=lambda r: (r["report_year"], r["checked"])):
+        best[(r["kpi"], r["year"])] = r
+    final = sorted(best.values(), key=lambda r: (r["kpi"], r["year"]))
+    with open(KPI_FILE, "w") as fh:
+        json.dump(final, fh, indent=1)
+    checked = sum(r["checked"] for r in final)
+    return f"✅ {len(final)} figures saved ({checked} found word-for-word in the source page). Open the dashboard below."
+
+
+def _load_kpis():
+    try:
+        with open(KPI_FILE) as fh:
+            return json.load(fh)
+    except Exception:
+        return []
+
+
+def _fmt(v):
+    return f"{v:,.1f}"
+
+
+def build_dashboard():
+    rows = _load_kpis()
+    if not rows:
+        return "No figures yet. Click **Extract KPIs** first.", [], [], None
+    cur = rows[0].get("currency", "")
+    by = {}
+    for r in rows:
+        by.setdefault(r["kpi"], {})[r["year"]] = r
+    order = [k for k in KPI_LIST if k in by] + sorted(k for k in by if k not in KPI_LIST)
+    # KPI cards: latest year and change vs the year before
+    cards = []
+    for k in order:
+        yrs = sorted(by[k])
+        last = by[k][yrs[-1]]
+        line = f"**{k} {yrs[-1]}:** {cur} {_fmt(last['value_bn'])} bn"
+        if len(yrs) > 1 and by[k][yrs[-2]]["value_bn"]:
+            prev = by[k][yrs[-2]]["value_bn"]
+            ch = (last["value_bn"] - prev) / abs(prev) * 100
+            line += f" ({'▲' if ch >= 0 else '▼'} {ch:+.1f}% vs {yrs[-2]})"
+        cards.append("- " + line)
+    md = f"### Key figures ({cur} billion)\n" + "\n".join(cards)
+    # charts: one line per KPI with 2+ years
+    charts = []
+    for k in order:
+        yrs = sorted(by[k])
+        if len(yrs) < 2:
+            continue
+        vals = [by[k][y]["value_bn"] for y in yrs]
+        fig, ax = plt.subplots(figsize=(6, 3.4), dpi=110)
+        ax.plot([str(y) for y in yrs], vals, marker="o", linewidth=2)
+        for x, v in zip([str(y) for y in yrs], vals):
+            ax.annotate(_fmt(v), (x, v), textcoords="offset points", xytext=(0, 7), ha="center", fontsize=8)
+        ax.set_title(f"{k} ({cur} bn)")
+        ax.grid(alpha=0.3)
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+        fig.tight_layout()
+        path = os.path.join(CHART_DIR, f"kpi_{uuid.uuid4().hex}.png")
+        fig.savefig(path)
+        plt.close(fig)
+        charts.append((path, k))
+        if len(charts) == 8:
+            break
+    table = [[r["kpi"], r["year"], _fmt(r["value_bn"]), r["currency"], f"{r['file']} p.{r['page']}",
+              "✅" if r["checked"] else "⚠️ check"] for r in rows]
+    csv_path = os.path.join(CHART_DIR, "kpis.csv")
+    with open(csv_path, "w", encoding="utf-8") as fh:
+        fh.write("kpi,year,value_bn,currency,source,checked\n")
+        for r in rows:
+            fh.write(f"{r['kpi']},{r['year']},{r['value_bn']},{r['currency']},\"{r['file']} p.{r['page']}\",{r['checked']}\n")
+    return md, charts, table, csv_path
+
+
+def write_insights(progress=gr.Progress()):
+    """The monthly-report text: what changed, possible reasons, 3 actions, caveats."""
+    rows = _load_kpis()
+    if not rows:
+        return "No figures yet. Click **Extract KPIs** first."
+    if claude is None:
+        return "⚠️ Insights need a Claude key (ANTHROPIC_API_KEY)."
+    progress(0.2, desc="Looking for explanations in the documents")
+    # give the AI the figures plus a few pages that explain performance
+    hits = search("analisis kinerja keuangan penyebab kenaikan penurunan pendapatan laba "
+                  "management discussion performance analysis reasons", k=6)
+    pages = expand_to_pages(hits, max_pages=4)
+    context = "\n\n".join(f"[{i+1}] ({h['file']}, {h.get('loc', 'page ' + str(h['page']))})\n{h['text']}"
+                          for i, h in enumerate(pages))
+    table = "\n".join(f"{r['kpi']} | {r['year']} | {r['value_bn']} bn {r['currency']} | {r['file']} p.{r['page']}"
+                      for r in rows)
+    progress(0.5, desc="Writing the report")
+    try:
+        msg = claude.messages.create(model=KPI_MODEL, max_tokens=2500, messages=[{"role": "user", "content":
+            "You are a business analyst writing a one-page management report for the company's leadership.\n"
+            "Use ONLY the figures and documents below. Sections (markdown):\n"
+            "## What changed\n(the 3-5 biggest movements, with numbers and % change)\n"
+            "## Likely reasons\n(only what the documents say, cite like [1]; if they do not explain it, say so)\n"
+            "## 3 recommended actions\n(practical, tied to the numbers)\n"
+            "## Data caveats\n(missing years, figures marked as needing a check)\n"
+            "Keep it under 450 words. Tables at most 5 columns.\n\n"
+            f"[Figures: KPI | year | value | source]\n{table}\n\n[Documents]\n{context}"}])
+        text, _ = clean_runaway("".join(b.text for b in msg.content if b.type == "text").strip())
+    except Exception as e:
+        return f"⚠️ Could not write the report: {type(e).__name__}"
+    sources = "\n".join(f"[{i+1}] {h['file']} — {h.get('loc', 'page ' + str(h['page']))}" for i, h in enumerate(pages))
+    log("📝 insights written")
+    return text + "\n\n---\n**📄 Sources**\n" + sources + \
+        "\n\n*Business analysis from the documents provided; not accounting, tax or investment advice.*"
+
+
+# ---------- Web page ----------
+with gr.Blocks(title=TITLE) as demo:
+    gr.Markdown(f"# {TITLE}\n{SUBTITLE}")
+    with gr.Tab("💬 Ask"):
+        gr.ChatInterface(fn=chat, **CHAT_KW, examples=["What is this document about?",
+                                                        "List the key points.",
+                                                        "这份文件的重点是什么？",
+                                                        "Plot the revenue from 2021 to 2025"])
+    with gr.Tab("📊 Dashboard"):
+        gr.Markdown("Pull the key figures from your reports once (each with its source page), "
+                    "then view them as cards, charts and a table. ✅ = number found word-for-word on the source page.")
+        with gr.Row():
+            kpi_btn = gr.Button("1️⃣ Extract KPIs", variant="primary")
+            show_btn = gr.Button("2️⃣ Show dashboard")
+            ins_btn = gr.Button("3️⃣ Write monthly report")
+        kpi_status = gr.Textbox(label="Status", lines=2)
+        cards = gr.Markdown()
+        gallery = gr.Gallery(label="Trends", columns=2, height="auto")
+        kpi_table = gr.Dataframe(headers=["KPI", "Year", "Value (bn)", "Currency", "Source", "Check"],
+                                 label="All figures", wrap=True)
+        csv_out = gr.File(label="Download figures (CSV)")
+        insights = gr.Markdown()
+        kpi_btn.click(extract_kpis, outputs=kpi_status).then(build_dashboard,
+                                                             outputs=[cards, gallery, kpi_table, csv_out])
+        show_btn.click(build_dashboard, outputs=[cards, gallery, kpi_table, csv_out])
+        ins_btn.click(write_insights, outputs=insights)
+    with gr.Tab("📁 Documents"):
+        uploader = gr.File(file_count="multiple", file_types=list(SUPPORTED) + list(OLD_FORMATS),
+                           label="Upload: PDF, Word (.docx), Excel (.xlsx/.csv), PowerPoint (.pptx), text")
+        status = gr.Textbox(label="Status", value=list_files(), lines=3)
+        with gr.Row():
+            pick = gr.Dropdown(choices=doc_names(), label="Choose a document", scale=3)
+            del_btn = gr.Button("🗑️ Delete", scale=1)
+            re_btn = gr.Button("🔁 Re-index", scale=1)
+        uploader.upload(handle_upload, inputs=uploader, outputs=status).then(
+            lambda: gr.Dropdown(choices=doc_names()), outputs=pick)
+        del_btn.click(delete_file, inputs=pick, outputs=[status, pick])
+        re_btn.click(reindex_file, inputs=pick, outputs=status)
+        with gr.Row():
+            live = gr.Textbox(label="Server status (latest step)", value=lambda: STATUS["text"], lines=1, scale=4)
+            gr.Button("🔄 Refresh status", scale=1).click(lambda: STATUS["text"], outputs=live)
+
+users = [tuple(u.split(":", 1)) for u in APP_USERS.split(",") if ":" in u]
+demo.launch(server_name="0.0.0.0", server_port=7860, auth=users or None,
+            allowed_paths=[CHART_DIR])
