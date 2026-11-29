@@ -459,7 +459,7 @@ def search(question, k=10, pool=30, file=None):
 MAX_PAGES = 6            # how many whole pages to give the AI
 PAGE_CHARS = 6000        # cap per page (keeps cost low)
 
-def expand_to_pages(hits, max_pages=MAX_PAGES):
+def expand_to_pages(hits, max_pages=MAX_PAGES, big=()):
     """A hit is a small piece of a page. Give the AI the WHOLE page instead,
     so a name and its title are never cut apart."""
     pages = []
@@ -471,7 +471,7 @@ def expand_to_pages(hits, max_pages=MAX_PAGES):
     for f, p in pages[:max_pages]:
         got = col.get(where={"$and": [{"file": f}, {"page": p}]}, include=["documents", "metadatas"])
         parts = sorted(zip(got["ids"], got["documents"]), key=lambda x: int(x[0].rsplit("|", 1)[1]))
-        text = "\n".join(d for _, d in parts)[:PAGE_CHARS]
+        text = "\n".join(d for _, d in parts)[:PAGE_CHARS * (2 if (f, p) in big else 1)]
         loc = (got["metadatas"][0] or {}).get("loc", f"page {p}") if got["metadatas"] else f"page {p}"
         out.append({"text": text, "file": f, "page": p, "loc": loc})
     return out
@@ -508,14 +508,49 @@ def multi_search(question):
     """Run every planned search and mix the results so each part of the question gets pages."""
     queries = plan_queries(question)
     if len(queries) == 1:
-        return search(queries[0], file=file_for_year(queries[0])), 1
+        return search(queries[0], file=file_for_year(queries[0])), queries
     results = [search(q, k=4, file=file_for_year(q)) for q in queries]   # a year → search that year's report
     mixed = []
     for i in range(max(len(r) for r in results)):    # take the 1st of each, then the 2nd of each...
         for r in results:
             if i < len(r):
                 mixed.append(r[i])
-    return mixed, len(queries)
+    return mixed, queries
+
+
+# ---------- Financial highlights: always give the AI each report's summary table ----------
+FIN_WORDS = re.compile(r"revenue|pendapatan|profit|laba|asset|aset|ebitda|equity|ekuitas|liabilit|"
+                       r"cash|arus kas|dividen|financial|keuangan|income|margin|debt|utang|beban|expense", re.I)
+HL_MARKERS = ["Ikhtisar Keuangan", "IKHTISAR KEUANGAN", "Ikhtisar Data Keuangan", "IKHTISAR DATA KEUANGAN",
+              "Financial Highlights", "FINANCIAL HIGHLIGHTS", "Financial Highlight", "FINANCIAL HIGHLIGHT"]
+BIG_NUM = re.compile(r"\d{1,3}(?:[.,]\d{3})+")      # 1.234.567 or 1,234,567
+HL_CACHE = {}
+
+
+def highlight_pages(file, n=2):
+    """Find a report's 'Ikhtisar Keuangan / Financial Highlights' pages: the summary tables with
+    several years of revenue, profit, assets... Picked by heading + how many big numbers the page has."""
+    if file in HL_CACHE:
+        return HL_CACHE[file]
+    pages = set()
+    for mk in HL_MARKERS:
+        r = col.get(where={"file": file}, where_document={"$contains": mk}, include=["metadatas"], limit=300)
+        pages.update(m["page"] for m in r["metadatas"])
+    scored = []
+    for p in sorted(pages)[:80]:
+        g = col.get(where={"$and": [{"file": file}, {"page": p}]}, include=["documents"])
+        text = "\n".join(g["documents"])
+        low = text.lower()
+        if "pendapatan" not in low and "revenue" not in low:
+            continue
+        score = len(BIG_NUM.findall(text)) + 5 * text.count("|")  // 20
+        if any(w in low for w in ("rkap", "proyeksi", "projection", "target")):
+            score //= 3                                      # budgets and forecasts are not actual results
+        scored.append((score, -p, p))
+    best = [p for s, _, p in sorted(scored, reverse=True)[:n] if s > 0]
+    HL_CACHE[file] = best
+    log(f"📊 highlights in {file}: pages {best}")
+    return best
 
 
 # ---------- Charts: the AI gives the numbers, the server draws the picture ----------
@@ -584,12 +619,26 @@ def answer(question):
     if col.count() == 0:
         return "📂 No documents yet. Please upload a PDF above.", None
     t = time.time()
-    hits, n_queries = multi_search(question)
+    hits, queries = multi_search(question)
+    n_queries = len(queries)
+    big = set()
+    if FIN_WORDS.search(question):                     # a money question: add each report's summary pages first
+        files = []
+        for q in queries + [question]:
+            f = file_for_year(q)
+            if f and f not in files:
+                files.append(f)
+        if not files:
+            all_docs = sorted(f for f in os.listdir(PDF_DIR) if f.lower().endswith(".pdf"))
+            files = all_docs if len(all_docs) <= 6 else []
+        hl = [{"file": f, "page": p, "text": ""} for f in files for p in highlight_pages(f)]
+        big = {(h["file"], h["page"]) for h in hl}
+        hits = hl + hits
     log(f"🔎 question: {question[:60]!r} → {len(hits)} matching chunks in {time.time() - t:.2f}s")
     if not hits:
         return "I couldn't find this in the documents. Try asking in a different way.", None
-    hits = expand_to_pages(hits, max_pages=min(12, max(MAX_PAGES, 2 * n_queries)))
-    log(f"📄 sending {len(hits)} full pages: " + ", ".join(f"p{h['page']}" for h in hits))
+    hits = expand_to_pages(hits, max_pages=min(16, max(MAX_PAGES, 2 * n_queries) + len(big)), big=big)
+    log(f"📄 sending {len(hits)} full pages: " + ", ".join(f"{os.path.splitext(h['file'])[0][-4:]}:p{h['page']}" for h in hits))
     context = "\n\n".join(f"[{i+1}] (Source: {h['file']}, {h.get('loc', 'page ' + str(h['page']))})\n{h['text']}"
                           for i, h in enumerate(hits))
     chart_rule = CHART_RULE if CHART_WORDS.search(question) else ""
@@ -603,6 +652,9 @@ Rules:
    parent company / group CONSOLIDATED figures. Annual reports also contain subsidiaries' figures:
    never use a subsidiary's number for the parent. If only a subsidiary's figure is found, say so clearly.
    Always state the unit (e.g. Rp trillion) and convert all years to the same unit.
+   Use ACTUAL results (Realisasi, audited figures). Never use targets or forecasts (RKAP, RJP, Target,
+   Proyeksi, Projection) as results. A report often shows several years side by side: use those too.
+   If two reports give different numbers for the same year, use the later report and say it was restated.
 6. Format with plain text, bullet points and markdown tables only. Never output HTML or SVG.{chart_rule}
 
 [Documents]
